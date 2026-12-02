@@ -340,6 +340,11 @@ log_passes: str = os.environ.get("SPYRE_LOG_PASSES", "")
 # Destination for kernel_cost.<pid>.jsonl; empty is off, set also prices quietly.
 kernel_cost_dir: str = os.environ.get("TORCH_SPYRE_KERNEL_COST_DIR", "")
 
+# Destination for spyre_provenance.<pid>.jsonl, one line per compiled kernel that
+# maps its provenance key to the source behind it; empty is off. The in-process
+# registry that spyre_trace_handler reads is kept either way.
+provenance_dir: str = os.environ.get("TORCH_SPYRE_PROVENANCE_DIR", "")
+
 # Structured per-compile timing records (timing_recorder.py).  Off by default;
 # when off, a timed region records nothing and allocates no event, but the call
 # site still builds its name and keyword arguments and this flag is still read,
@@ -629,6 +634,7 @@ _cache_config_ignore_prefix: list[str] = [
     "timing",
     "dump_cost_expr_file",
     "kernel_cost_dir",
+    "provenance_dir",
     "spyre_kernel_cache",
     # Read at call time; the generated code is the same for every value.
     "precomputed_kernel_key",

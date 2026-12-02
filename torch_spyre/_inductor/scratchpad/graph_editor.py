@@ -54,6 +54,7 @@ from torch_spyre._inductor.loop_node import (
     top_level_entry,
 )
 from torch_spyre._inductor.pass_utils import origin_in_graph
+from torch_spyre._inductor.provenance import clone_provenance
 
 # In-place collectives whose codegen reads exactly one tensor operand,
 # ``inputs[0]``, and only through ``codegen_reference``/``get_layout``.  The
@@ -258,6 +259,16 @@ class GraphEditor:
         new_com_buf.origins.add(new_fx_node)
         new_com_buf.origin_node = new_fx_node
         copy_op_metadata(metadata_source, new_com_buf)
+        # The clone's own FX node has no stack trace, so without this its kernel
+        # shows neither a source line nor the pass that inserted it.
+        clone_provenance(
+            buffer,
+            new_com_buf,
+            buf_fx,
+            new_fx_node,
+            pass_name="scratchpad_planning",
+            reason="LX input clone" if input else "LX output clone",
+        )
         new_com_buf.name = self.lowering.register_buffer(new_com_buf)
         register_operation_after_graph_edit(self.lowering, new_com_buf)
         new_buf_name = new_com_buf.get_name()

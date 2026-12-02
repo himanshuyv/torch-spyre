@@ -51,6 +51,7 @@ from torch_spyre._inductor.pass_utils import (
     copy_op_metadata,
     register_operation_after_graph_edit,
 )
+from torch_spyre._inductor.provenance import clone_provenance
 from torch_spyre._inductor.scratchpad.allocator import ScratchpadOptimizationPass
 from torch_spyre._inductor.scratchpad.graph_editor import GraphEditor
 from torch_spyre.ops.fallbacks import fallback_ops
@@ -244,6 +245,14 @@ def _dump_buffers(
         dump_buf.origins.add(dump_fx)
         dump_buf.origin_node = dump_fx
         copy_op_metadata(buf, dump_buf)  # keep it in buf's coarse-tile/loop-group
+        clone_provenance(
+            buf,
+            dump_buf,
+            buf_fx,
+            dump_fx,
+            pass_name="scratchpad_planning",
+            reason="LX context switch: dump to HBM",
+        )
         dump_buf.op_it_space_splits = getattr(buf, "op_it_space_splits", ({}, {}))
         dump_buf.name = graph.register_buffer(dump_buf)
         register_operation_after_graph_edit(graph, dump_buf)
@@ -302,6 +311,14 @@ def _restore_buffers(
         restore_buf.origins.add(restore_fx)
         restore_buf.origin_node = restore_fx
         copy_op_metadata(buf, restore_buf)
+        clone_provenance(
+            dump_buf,
+            restore_buf,
+            dump_fx,
+            restore_fx,
+            pass_name="scratchpad_planning",
+            reason="LX context switch: restore to LX",
+        )
         # Without this, restore_buf defaults to an untiled single-core view,
         # which disagrees with buf's own 32-core split as seen by buf's other
         # users. Since this write aliases buf's own layout object (via

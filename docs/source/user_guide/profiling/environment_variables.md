@@ -118,6 +118,7 @@ The `stage:` regions are:
 | `stage:SpyreAsyncCompile:generate_bundle` / `:generate_ktir` | Backend-input generation, per kernel |
 | `stage:SpyreAsyncCompile:kernel_provenance` | Kernel provenance descriptor, per kernel |
 | `stage:SpyreAsyncCompile:backend_compile` | The backend compiler, per kernel (named in `meta.tool`); distinct from [`stage:torch:backend_compile`](#upstream-pytorch-phases) |
+| `stage:SpyreAsyncCompile:backend_compile_pooled` | A backend compile run in the compile pool, per kernel: submit to done, so it includes any wait for a worker; `meta.error` names a failure. No parent event |
 | `stage:SpyreAsyncCompile:prepare_kernel` | Loading the backend's output |
 | `stage:SpyreAsyncCompile:backend_skipped` | Marker where the backend was skipped; its duration is not a measurement |
 
@@ -136,6 +137,12 @@ compile, so group by it rather than summing the whole record.
 than one compile thread the work goes to a pool worker, which does not share this
 recorder, so no `backend_compile` event is emitted and the subtraction above
 would charge the backend to the frontend. Measure with a single compile thread.
+
+The parent does record each pooled compile, as `backend_compile_pooled`: the time
+from submission until the result arrives. It answers "how long did this kernel's
+backend compile take", not "how much compile time was backend". Pooled compiles
+overlap each other and the parent's own work, so they are kept out of the
+subtraction above; summing them would push the frontend below its real value.
 
 ### Upstream PyTorch phases
 
@@ -294,6 +301,23 @@ zero.
 Setting the directory runs the cost model pass quietly; `SPYRE_DUMP_COST` still
 controls whether the report is printed. The setting is kept out of the FX graph
 cache key, so turning it on does not invalidate cached kernels.
+
+## Kernel provenance sidecar
+
+`TORCH_SPYRE_PROVENANCE_DIR=dir` appends one JSON line per compiled kernel to
+`dir/spyre_provenance.<pid>.jsonl`: what the kernel's `provenance_key` -- the key
+its device trace events carry -- stands for. Off by default.
+
+Each line carries `v`, `provenance_key`, `kernel`, `compile_id`, `aten_ops` and
+`debug_handles`. Each handle has its `id` (a string, as the trace's
+`args.debug_handles` spells it), `source` (`file`, `start_line`, ...), `aten_op`,
+`ir_chain`, `fused_from` and `transform_history`.
+
+A kernel is written once per process. Kernels replayed from the FX graph cache
+are written too, because their wrapper rebuilds the OpSpecs the record comes
+from. The same records are kept in process whether or not the directory is set,
+for [`spyre_trace_handler`](pytorch_profiler.md#source-lines-in-the-trace). The
+setting is kept out of the FX graph cache key.
 
 ## FFDC (First Failure Data Capture)
 

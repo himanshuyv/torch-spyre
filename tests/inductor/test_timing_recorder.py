@@ -53,6 +53,28 @@ def _pass_event(pipeline_cls, pass_name):
 class TestRecorder:
     """The recorder itself, independent of the config gate."""
 
+    def test_record_completed_adds_a_closed_event_without_a_parent(self):
+        # Work timed elsewhere (a pool worker) was never inside this thread's
+        # open region, so nesting it there would charge it to that region.
+        recorder = TimingRecorder()
+        with recorder.stage("compile"):
+            done = recorder.record_completed("pooled", 100, 350, kernel="k")
+        recorder.finalize()
+        assert done.is_closed
+        assert done.parent_ordinal is None
+        assert (done.t_start_ns, done.t_end_ns, done.inclusive_ns) == (100, 350, 250)
+        assert done.self_ns == 250
+        assert done.meta == {"kernel": "k"}
+        events = _by_name(recorder)
+        assert events["compile"].self_ns == events["compile"].inclusive_ns
+
+    def test_record_completed_takes_the_next_ordinal(self):
+        recorder = TimingRecorder()
+        with recorder.stage("first") as first:
+            pass
+        done = recorder.record_completed("second", 1, 2)
+        assert done.ordinal == first.ordinal + 1
+
     def test_nesting_and_self_time(self):
         recorder = TimingRecorder()
         with recorder.stage("pipeline", passes=2) as pipeline:
@@ -296,6 +318,14 @@ class TestRecordPath:
 
 class TestGate:
     """Timing is off unless asked for, and records nothing when off."""
+
+    def test_record_completed_follows_the_gate(self):
+        with config.patch({"timing": False}):
+            timing_recorder.record_completed("ignored", 1, 2)
+        assert timing_recorder.RECORDER.events == ()
+        with config.patch({"timing": True}):
+            timing_recorder.record_completed("kept", 1, 2, mode="pool")
+        assert _by_name(timing_recorder.RECORDER)["kept"].meta == {"mode": "pool"}
 
     def test_records_nothing_when_disabled(self):
         with config.patch({"timing": False}):

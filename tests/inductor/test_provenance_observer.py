@@ -31,6 +31,7 @@ from torch_spyre._inductor.op_spec import ProvenanceTransform
 from torch_spyre._inductor.provenance import (
     _SPYRE_PROV_HISTORY_ATTR,
     build_debug_handle,
+    clone_provenance,
     preserve_provenance,
     merge_provenance,
     decompose_provenance,
@@ -669,3 +670,134 @@ class TestPipelineWrapping:
         after_second = sum(1 for r in prov_logs if "dedup_reset_pass" in r.getMessage())
         assert after_first >= 1
         assert after_second > after_first  # reset -> a new run warns again
+
+
+@pytest.fixture
+def prov_info_logs():
+    """Like ``prov_logs``, but also captures the INFO-level provenance audit."""
+    with inductor_config.patch("trace.provenance_tracking_level", 1):
+        reset_provenance_warnings()
+        logger = logging.getLogger("spyre.inductor.provenance")
+        handler = logging.handlers.MemoryHandler(capacity=10000)
+        prev_level = logger.level
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            yield handler.buffer
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+
+
+class _FakeFxNode:
+    """Hashable FX-node stand-in (origins are a set); only ``meta`` is read."""
+
+    def __init__(self, meta):
+        self.meta = meta
+
+
+def _fx_node(stack_trace=None):
+    return _FakeFxNode({} if stack_trace is None else {"stack_trace": stack_trace})
+
+
+_TRACE = '  File "/home/u/model.py", line 9, in forward\n    y = x * 2\n'
+
+
+class TestCloneProvenance:
+    def test_records_a_clone_naming_the_pass(self):
+        source, clone = _Buf(origins={"x"}), _Buf(origins={"clone"})
+        clone_provenance(
+            source,
+            clone,
+            _fx_node(),
+            _fx_node(),
+            pass_name="scratchpad_planning",
+            reason="LX input clone",
+        )
+        assert getattr(clone, _SPYRE_PROV_HISTORY_ATTR) == (
+            ProvenanceTransform("clone", "scratchpad_planning", "LX input clone"),
+        )
+        # The clone keeps its own origin: layout passes key off it.
+        assert clone.origins == {"clone"}
+
+    def test_carries_the_source_history_first(self):
+        prior = ProvenanceTransform("decomposition", "split_multi_ops")
+        source, clone = _Buf(origins={"x"}), _Buf(origins={"clone"})
+        setattr(source, _SPYRE_PROV_HISTORY_ATTR, (prior,))
+        clone_provenance(source, clone, _fx_node(), _fx_node(), pass_name="p")
+        history = getattr(clone, _SPYRE_PROV_HISTORY_ATTR)
+        assert history[0] == prior
+        assert history[-1].kind == "clone"
+
+    def test_copies_the_source_stack_trace(self):
+        source_fx, clone_fx = _fx_node(_TRACE), _fx_node()
+        clone_provenance(_Buf(), _Buf(), source_fx, clone_fx, pass_name="p")
+        assert clone_fx.meta["stack_trace"] == _TRACE
+
+    def test_never_overwrites_the_clone_stack_trace(self):
+        own = '  File "/home/u/other.py", line 1, in f\n'
+        clone_fx = _fx_node(own)
+        clone_provenance(_Buf(), _Buf(), _fx_node(_TRACE), clone_fx, pass_name="p")
+        assert clone_fx.meta["stack_trace"] == own
+
+    def test_graph_input_source_leaves_the_clone_sourceless(self):
+        # A placeholder has no stack trace; the clone still says who made it.
+        clone_fx = _fx_node()
+        clone = _Buf(origins={"clone"})
+        graph_input = SimpleNamespace()  # no history attribute at all
+        clone_provenance(graph_input, clone, _fx_node(), clone_fx, pass_name="p")
+        assert "stack_trace" not in clone_fx.meta
+        assert [t.kind for t in getattr(clone, _SPYRE_PROV_HISTORY_ATTR)] == ["clone"]
+
+    def test_handle_of_a_traced_clone_names_its_source_and_pass(self):
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        mul = graph.call_function(torch.ops.aten.mul.Tensor, (x, 2))
+        mul.meta["stack_trace"] = _TRACE
+        copy = graph.call_function(torch.ops.aten.clone.default, (mul,))
+        clone = _Buf(origins={copy}, origin_node=copy, name="buf9")
+        clone_provenance(_Buf(origins={mul}), clone, mul, copy, pass_name="p")
+        handle = build_debug_handle(clone)
+        assert handle.source.to_str() == "/home/u/model.py:9:0"
+        assert handle.transform_history[-1].pass_name == "p"
+
+
+class TestUntracedCreationAudit:
+    def test_new_buffer_without_source_or_record_is_noted(self, prov_info_logs):
+        target = _NodeListTarget([])
+        with SpyreGraphTransformObserver(target, "makes_copies", kind="node"):
+            target.append(_unit(_Buf(origins={_fx_node()}, name="buf5")))
+        notes = [
+            r for r in prov_info_logs if "spyre-provenance-audit" in r.getMessage()
+        ]
+        assert len(notes) == 1
+        assert notes[0].levelno == logging.INFO
+        assert "makes_copies" in notes[0].getMessage()
+        assert "buf5" in notes[0].getMessage()
+
+    def test_not_a_warning(self, prov_logs):
+        # The zero-warning integration test must not see this audit.
+        target = _NodeListTarget([])
+        with SpyreGraphTransformObserver(target, "makes_copies", kind="node"):
+            target.append(_unit(_Buf(origins={_fx_node()})))
+        assert not any("spyre-provenance" in r.getMessage() for r in prov_logs)
+
+    def test_recorded_clone_is_not_noted(self, prov_info_logs):
+        target = _NodeListTarget([])
+        with SpyreGraphTransformObserver(target, "records_copies", kind="node"):
+            clone = _Buf(origins={_fx_node()})
+            clone_provenance(_Buf(), clone, _fx_node(), _fx_node(), pass_name="p")
+            target.append(_unit(clone))
+        assert not any("records_copies" in r.getMessage() for r in prov_info_logs)
+
+    def test_new_buffer_with_a_source_line_is_not_noted(self, prov_info_logs):
+        target = _NodeListTarget([])
+        with SpyreGraphTransformObserver(target, "lowers_user_op", kind="node"):
+            target.append(_unit(_Buf(origins={_fx_node(_TRACE)})))
+        assert not any("lowers_user_op" in r.getMessage() for r in prov_info_logs)
+
+    def test_sourceless_creation_pass_is_not_noted(self, prov_info_logs):
+        target = _NodeListTarget([])
+        with SpyreGraphTransformObserver(target, "insert_restickify", kind="node"):
+            target.append(_unit(_Buf(origins={_fx_node()})))
+        assert not any("insert_restickify" in r.getMessage() for r in prov_info_logs)

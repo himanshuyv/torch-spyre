@@ -184,13 +184,18 @@ site has already been converted.
     the parent's origins and appends a `decomposition` record. Pass
     `inherit_origins=False` only when every child already has its own deliberate
     semantic FX origin, as `split_multi_ops` does.
+  + `clone_provenance(source, clone, source_fx, clone_fx, pass_name,
+    reason=None)` is for a copy the pass inserts, such as an LX staging clone.
+    It copies the source FX node's `stack_trace` onto the clone's node when the
+    clone has none, and appends a `clone` record to the source's history. The
+    clone keeps its own origin, because layout passes key off it.
 
 Transformation history is an immutable tuple of `ProvenanceTransform` records.
 Each record separates `kind`, `pass_name`, and optional `reason`; do not
 reintroduce a scalar context attribute. `DebugHandle.transform_history` is the
 authoritative serialized form for lower-IR transformation records. The current
-helpers emit `rewrite`, `fusion`, and `decomposition`; the schema also supports
-`clone` and `remap` for passes that explicitly implement those relationships.
+helpers emit `rewrite`, `fusion`, `decomposition`, and `clone`; the schema also
+supports `remap` for passes that explicitly implement that relationship.
 
 When a lower-IR pass creates a fresh semantic FX node, retain the parent source
 lineage while assigning the child's own operation identity. In practice, copy
@@ -219,6 +224,15 @@ intentionally remaps an existing buffer must separately declare that policy in
 `INTENTIONAL_PROVENANCE_REMAP_PASSES`. A pass that intentionally deletes
 buffers without forwarding provenance must be listed separately in
 `INTENTIONAL_PROVENANCE_REMOVAL_PASSES`.
+
+A new buffer can also have origins and still be untraceable: its origin is an
+FX node the pass created, with no `stack_trace`, and it carries no
+transformation record. Its kernel's handle then names neither a source line nor
+the pass. The observer reports such buffers at INFO, as
+`[spyre-provenance-audit]` on logger `spyre.inductor.provenance`, once per pass
+and naming the buffers. It is not a warning, because nothing was dropped, and
+several passes create copies this way today. Record the creation with
+`clone_provenance` or `decompose_provenance`.
 
 The observer is disabled by default and follows Inductor's
 `trace.provenance_tracking_level`: every positive level, including level 2,

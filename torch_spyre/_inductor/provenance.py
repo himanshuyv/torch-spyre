@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import Any, Sequence
 
 import regex
@@ -104,9 +105,23 @@ def _source_from_node(node: Any) -> SourceLoc | None:
     # Prefer the innermost non-torch frame: the model source line closest to the
     # op call (frames run outermost -> innermost, so [-1] is closest). Fall back to
     # the innermost frame overall when every frame is torch-internal.
-    user = [(f, ln) for (f, ln) in matches if "/torch/" not in f]
-    file, line = (user or matches)[-1]
+    frames = [(_normalized_path(f), ln) for (f, ln) in matches]
+    user = [(f, ln) for (f, ln) in frames if "/torch/" not in f]
+    file, line = (user or frames)[-1]
     return SourceLoc(file=file, start_line=int(line))
+
+
+def _normalized_path(path: str) -> str:
+    """One spelling per file, so the same source gives the same handle ID.
+
+    A script started as ``python ../scripts/model.py`` reports frames as
+    ``<cwd>/../scripts/model.py``, so the same line hashed to a different ID (and
+    the kernel to a different provenance key) depending on the directory it was
+    run from. Collapse ``..`` and ``.`` in absolute paths. Relative paths and
+    pseudo-files such as ``<eval_with_key>.1`` are left alone: resolving them
+    would make the ID depend on the working directory instead.
+    """
+    return os.path.normpath(path) if os.path.isabs(path) else path
 
 
 def _aten_from_node(node: Any) -> str | None:
@@ -352,6 +367,38 @@ def decompose_provenance(
         _append_transform((old,), child, transform)
 
 
+def clone_provenance(
+    source: Any,
+    clone: Any,
+    source_fx: Any,
+    clone_fx: Any,
+    pass_name: str,
+    reason: str | None = None,
+) -> None:
+    """A pass copied ``source`` into ``clone``: say so, and point at its source.
+
+    For a copy a pass inserts, such as an LX staging clone. The clone keeps its
+    own FX origin (layout passes key off it), so origins are not unioned. Two
+    things are carried instead:
+
+    - ``source_fx``'s ``stack_trace`` is copied onto ``clone_fx`` when the clone
+      has none, so the copy's handle names the source line of the value it
+      copies. A graph input has no stack trace, so its copies stay source-less.
+    - ``source``'s transformation history, plus a ``clone`` record naming the
+      pass, so even a source-less copy says which pass made it and why.
+
+    ``source`` may be a graph input, which carries no history: then the clone's
+    history is the single new record.
+    """
+    source_meta = getattr(source_fx, "meta", None) or {}
+    clone_meta = getattr(clone_fx, "meta", None)
+    trace = source_meta.get("stack_trace")
+    if trace and clone_meta is not None and not clone_meta.get("stack_trace"):
+        clone_meta["stack_trace"] = trace
+    transform = ProvenanceTransform(kind="clone", pass_name=pass_name, reason=reason)
+    _append_transform((source,), clone, transform)
+
+
 # Passes whose newly-created buffers are legitimately source-less
 # (compiler-generated, analogous to LLVM getCompilerGenerated). This exemption
 # applies only to creation; it must not hide provenance loss on existing buffers
@@ -383,6 +430,8 @@ INTENTIONAL_PROVENANCE_REMOVAL_PASSES = frozenset({"deadcode_elimination"})
 # Pass pipelines currently run serially, so this module-level mutable set does
 # not require synchronization; revisit if concurrent pass execution is added.
 _warned_passes: set[str] = set()
+# The same dedup for the INFO-level audit of untraced new buffers.
+_noted_passes: set[str] = set()
 
 
 def reset_provenance_warnings() -> None:
@@ -393,6 +442,7 @@ def reset_provenance_warnings() -> None:
     that hits the same regression must warn again.
     """
     _warned_passes.clear()
+    _noted_passes.clear()
 
 
 def _provenance_enabled() -> bool:
@@ -529,6 +579,7 @@ class SpyreGraphTransformObserver:
         removal_exempt = self.pass_name in INTENTIONAL_PROVENANCE_REMOVAL_PASSES
         after_units = _iter_prov_units(self.target, self.kind)
         after_keys = {_unit_key(unit) for unit in after_units}
+        untraced: list[Any] = []
         for u in after_units:
             snap = self._before.get(_unit_key(u))
             now = _origins_of(u)
@@ -574,6 +625,11 @@ class SpyreGraphTransformObserver:
                     "created a buffer without provenance; use "
                     "preserve_/merge_/decompose_provenance"
                 )
+            elif not creation_exempt and _untraced(u, now):
+                untraced.append(_unit_key(u))
+
+        if untraced:
+            self._note_untraced(untraced)
 
         if removal_exempt or remap_exempt:
             return
@@ -623,3 +679,30 @@ class SpyreGraphTransformObserver:
             f"[spyre-provenance] pass '{self.pass_name}' {msg}. "
             f"Provenance may be lost for affected kernels."
         )
+
+    def _note_untraced(self, names: list[Any]) -> None:
+        """Report new buffers that no source line or record explains, at INFO.
+
+        Not a warning: such a buffer has origins, so nothing was dropped, but its
+        kernel's handle will show no source and no pass. Several passes create
+        copies this way today, so this is an audit to work through, not a
+        regression signal.
+        """
+        if self.pass_name in _noted_passes:
+            return
+        _noted_passes.add(self.pass_name)
+        logger.info(
+            "[spyre-provenance-audit] pass '%s' created %d buffer(s) with no "
+            "source line and no transformation record: %s. Record the creation "
+            "with clone_/decompose_provenance so the kernel names this pass.",
+            self.pass_name,
+            len(names),
+            ", ".join(str(name) for name in names),
+        )
+
+
+def _untraced(unit: Any, origins: frozenset) -> bool:
+    """Whether a new buffer's handle would show neither a source nor a pass."""
+    if _transform_history_of(unit):
+        return False
+    return not any(_source_from_node(origin) for origin in origins)

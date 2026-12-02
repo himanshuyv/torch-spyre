@@ -354,6 +354,37 @@ class TestBuildDebugHandle:
         h = build_debug_handle(_buffer([n]))
         assert h.source.to_str() == "/home/u/model.py:42:0"
 
+    def test_source_path_spelling_does_not_change_the_id(self):
+        # `python ../scripts/model.py` run from two directories reports the same
+        # file as two absolute spellings; both must give one source and one ID.
+        def handle_for(path):
+            n = _node("relu", path, 42, "aten.relu.default")
+            return build_debug_handle(_buffer([n], origin_node=n, name="op0"))
+
+        plain = handle_for("/home/u/scripts/model.py")
+        from_t1 = handle_for("/home/u/t1/../scripts/model.py")
+        from_t2 = handle_for("/home/u/t2/./../scripts/model.py")
+        assert from_t1.source.file == "/home/u/scripts/model.py"
+        assert plain.id == from_t1.id == from_t2.id
+
+    def test_relative_and_pseudo_paths_are_kept(self):
+        # Resolving these would tie the ID to the working directory instead.
+        for path in ("scripts/../model.py", "<eval_with_key>.1"):
+            n = _node("relu", path, 3, "aten.relu.default")
+            h = build_debug_handle(_buffer([n], origin_node=n))
+            assert h.source.file == path
+
+    def test_torch_frame_filter_sees_the_normalized_path(self):
+        # A user frame whose raw spelling passes through a torch directory is
+        # still a user frame once normalized, and the reverse.
+        n = _node("x", aten="aten.linear.default")
+        n.meta["stack_trace"] = (
+            '  File "/home/u/torch/../model.py", line 7, in forward\n'
+            '  File "/usr/lib/py/../torch/_ops.py", line 5, in f\n'
+        )
+        h = build_debug_handle(_buffer([n]))
+        assert h.source.to_str() == "/home/u/model.py:7:0"
+
     def test_sort_is_deterministic_with_same_name(self):
         # Defensive: two synthetic nodes with the same .name (impossible in a real
         # FX graph — _Namespace guarantees uniqueness — but the secondary sort key

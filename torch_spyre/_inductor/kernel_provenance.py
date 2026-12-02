@@ -155,6 +155,17 @@ def build_kernel_provenance_descriptor(
     )
 
 
+def kernel_debug_handles(
+    specs: Sequence[OpSpec | LoopSpec],
+) -> tuple[DebugHandle, ...]:
+    """The directly attached handles of a finalized OpSpec tree, deduplicated.
+
+    Same order and deduplication as ``KernelProvenanceDescriptor.debug_handle_ids``,
+    but the full records, so a consumer can resolve each ID to its source.
+    """
+    return _deduplicate_handles(_iter_debug_handles(specs))
+
+
 def _iter_debug_handles(
     specs: Sequence[OpSpec | LoopSpec],
 ) -> Iterator[DebugHandle]:

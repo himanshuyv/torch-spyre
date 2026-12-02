@@ -172,6 +172,29 @@ class TimingRecorder:
         """Time a region, recording ``meta`` alongside it."""
         return _Region(self, name, meta)
 
+    def record_completed(
+        self, name: str, t_start_ns: int, t_end_ns: int, **meta: Any
+    ) -> _Event:
+        """Record a region that was timed elsewhere, already closed.
+
+        For work this thread did not run, such as a compile in a pool worker:
+        the event has no parent, because no region on this thread enclosed it.
+        """
+        with self._lock:
+            ordinal = self._next_ordinal
+            self._next_ordinal = ordinal + 1
+            event = _Event(
+                name=name,
+                ordinal=ordinal,
+                parent_ordinal=None,
+                t_start_ns=t_start_ns,
+                t_end_ns=t_end_ns,
+                inclusive_ns=t_end_ns - t_start_ns,
+                meta=meta,
+            )
+            self._events.append(event)
+        return event
+
     def set_run_meta(self, **kv: Any) -> None:
         with self._lock:
             self.run_meta.update(kv)
@@ -399,9 +422,22 @@ def record_path(path: str, pid: Optional[int] = None) -> str:
 #: the entire Inductor compile as backend time and report no frontend at all.
 BACKEND_COMPILE_EVENT = "stage:SpyreAsyncCompile:backend_compile"
 
+#: A backend compile that ran in Inductor's compile pool, timed from submission to
+#: completion (so it includes any wait for a free worker). Kept apart from
+#: BACKEND_COMPILE_EVENT on purpose: pooled compiles overlap each other and the
+#: parent's own work, so subtracting their sum from the compile total, as a
+#: frontend reader does with BACKEND_COMPILE_EVENT, would undercount the frontend.
+POOLED_BACKEND_COMPILE_EVENT = "stage:SpyreAsyncCompile:backend_compile_pooled"
+
 
 def is_enabled() -> bool:
     return config.timing
+
+
+def record_completed(name: str, t_start_ns: int, t_end_ns: int, **meta: Any) -> None:
+    """Record an already-timed region when timing is on; otherwise do nothing."""
+    if config.timing:
+        RECORDER.record_completed(name, t_start_ns, t_end_ns, **meta)
 
 
 def stage(name: str, **meta: Any) -> ContextManager[_Event]:

@@ -28,6 +28,7 @@ from torch._inductor.codecache import CodeCacheFuture
 from torch._inductor.async_compile import shutdown_compile_workers
 
 from torch_spyre._inductor import config as spyre_config
+from torch_spyre._inductor import timing_recorder
 from torch_spyre._inductor.codegen.compute_ops import SymbolKind
 from torch_spyre.execution import async_compile as async_compile_mod
 from torch_spyre.execution import kernel_cache
@@ -853,3 +854,73 @@ def test_cache_disabled_sync_runner_gets_8char_uuid():
         expected_prefix = FIXED_UUID_HEX[:8]
         assert runners_created == [expected_prefix]
         assert scope["kernel"][4] == expected_prefix
+
+
+def _submit_pooled(compiler, pool, kernel_name="sdsc_0"):
+    with (
+        torch._inductor.config.patch({"compile_threads": 2}),
+        patch.object(compiler, "wait_pool_ready"),
+        patch.object(compiler, "use_process_pool", return_value=True),
+        patch.object(compiler, "process_pool", return_value=pool),
+    ):
+        return compiler._submit_backend_compile(
+            kernel_name,
+            "/tmp/kernel",
+            backend_loop_unroll=False,
+            ktir_device_mlir="",
+            timeout=None,
+        )
+
+
+@pytest.fixture
+def _timing_on():
+    timing_recorder.RECORDER._reset()
+    with spyre_config.patch(timing=True):
+        yield timing_recorder.RECORDER
+    timing_recorder.RECORDER._reset()
+
+
+def test_pooled_backend_compile_is_timed_when_it_finishes(_timing_on):
+    """The worker's recorder is in another process, so the parent times it."""
+    pool = _RecordingPool()
+    task = _submit_pooled(async_compile_mod.SpyreAsyncCompile(), pool)
+    assert _timing_on.events == ()  # nothing until the result arrives
+    pool.futures[-1].set_result("/tmp/kernel")
+    assert task is pool.futures[-1]
+    (event,) = _timing_on.events
+    assert event.name == timing_recorder.POOLED_BACKEND_COMPILE_EVENT
+    assert event.meta == {
+        "kernel": "sdsc_0",
+        "tool": "dbo-opt",
+        "mode": "pool",
+        "error": None,
+    }
+    assert event.is_closed and event.inclusive_ns >= 0
+    assert event.parent_ordinal is None
+
+
+def test_pooled_backend_compile_keeps_out_of_the_frontend_subtraction(_timing_on):
+    # Pooled compiles overlap: summing them under the inline event's name would
+    # drive the frontend total below its real value.
+    pool = _RecordingPool()
+    _submit_pooled(async_compile_mod.SpyreAsyncCompile(), pool)
+    pool.futures[-1].set_result("/tmp/kernel")
+    names = {event.name for event in _timing_on.events}
+    assert timing_recorder.BACKEND_COMPILE_EVENT not in names
+
+
+def test_failed_pooled_backend_compile_is_timed_with_its_error(_timing_on):
+    pool = _RecordingPool()
+    _submit_pooled(async_compile_mod.SpyreAsyncCompile(), pool)
+    pool.futures[-1].set_exception(RuntimeError("dbo-opt failed"))
+    (event,) = _timing_on.events
+    assert event.meta["error"] == "RuntimeError"
+
+
+def test_pooled_backend_compile_untimed_when_timing_is_off():
+    timing_recorder.RECORDER._reset()
+    pool = _RecordingPool()
+    with spyre_config.patch(timing=False):
+        _submit_pooled(async_compile_mod.SpyreAsyncCompile(), pool)
+        pool.futures[-1].set_result("/tmp/kernel")
+    assert timing_recorder.RECORDER.events == ()

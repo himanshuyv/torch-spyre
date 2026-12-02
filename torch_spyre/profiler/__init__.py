@@ -16,10 +16,13 @@
 Spyre profiling package.
 
 The public API provides FFDC retrieval (``get_diagnostic_report``, also bound as
-``torch.spyre.get_diagnostic_report``). Device presence is
-``torch.spyre.is_available()``, not a flag on this package.
+``torch.spyre.get_diagnostic_report``) and ``spyre_trace_handler``, an
+``on_trace_ready`` handler that adds each Spyre kernel's source lines and ATen
+ops to an exported trace. Device presence is ``torch.spyre.is_available()``, not
+a flag on this package.
 """
 
 from torch_spyre.profiler._ffdc import get_diagnostic_report
+from torch_spyre.profiler.provenance_trace import spyre_trace_handler
 
-__all__ = ["get_diagnostic_report"]
+__all__ = ["get_diagnostic_report", "spyre_trace_handler"]

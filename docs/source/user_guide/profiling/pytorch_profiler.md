@@ -206,9 +206,49 @@ Kernel events (and, once counters are available, memcpy events) carry
   wrap.
 
 The key-bearing event name remains the compatibility join for raw traces and
-name-only consumers. The trace does not embed source locations or full
-transformation lineage. Durable source attribution requires pairing it with
-`spyre_provenance.json`, which a separate artifact-publication change writes.
+name-only consumers. The trace Kineto writes does not embed source locations or
+full transformation lineage; the next section adds them.
+
+### Source lines in the trace
+
+`torch_spyre.profiler.spyre_trace_handler(dir)` is an `on_trace_ready` handler,
+like Inductor's `inductor_trace_handler`. It exports the trace and resolves each
+Spyre kernel against the provenance records of the kernels this process
+compiled:
+
+```python
+from torch_spyre.profiler import spyre_trace_handler
+
+with torch.profiler.profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+    on_trace_ready=spyre_trace_handler("./traces"),
+):
+    compiled(x)
+```
+
+- A device event with `args.provenance_key` gains `spyre_kernel`,
+  `spyre_aten_ops`, `spyre_sources` (each `file:line` of the kernel's handles,
+  fused ones included) and `spyre_compile_id`, and `stack` when it has none.
+  A key with no record gets `spyre_provenance_missing: true`.
+- The host spans `launch_jobplan:<kernel>` and `prepare_kernel:<kernel>` gain
+  the same, and the `provenance_key`, when the kernel name maps to one key.
+  Kernel names repeat across graphs, so a name with several keys gets
+  `spyre_provenance_keys` with all of them instead.
+- The trace's top level gains `spyre_provenance`, counting what was matched.
+
+Pass `use_gzip=True` for `.json.gz`. Pass `sidecar_dir` to add records from
+[`TORCH_SPYRE_PROVENANCE_DIR`](environment_variables.md#kernel-provenance-sidecar)
+files, for kernels another process compiled. A trace with more events than
+Inductor's `TORCH_COMPILE_DEBUG_MAX_EVENTS` is written unannotated.
+
+To annotate a trace that is already exported, from the sidecars alone:
+
+```bash
+python -m torch_spyre.profiler.provenance_trace trace.json --sidecar-dir dir
+```
+
+Device time stays per kernel. A fused kernel's time belongs to the whole set in
+`spyre_sources`; the trace has no split between the ops inside it.
 
 The v1 key is a trace-to-sidecar join key only. It is not a compilation cache
 key or a cross-machine artifact identifier; source-path, schema, or toolchain

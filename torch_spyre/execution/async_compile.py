@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
@@ -39,6 +40,7 @@ from torch_spyre._inductor.kernel_cost import record_kernel_cost
 from torch_spyre._inductor.kernel_provenance import (
     build_kernel_provenance_descriptor,
 )
+from torch_spyre._inductor.provenance_registry import record_kernel_provenance
 from torch_spyre._inductor.codegen.bundle import generate_bundle
 from torch_spyre.profiler._ffdc import CATEGORY_COMPILE_BACKEND, try_collect
 from .kernel_runner import (
@@ -345,6 +347,38 @@ def _run_backend_compiler(
     return compile_dir
 
 
+def _time_pooled_backend_compile(
+    task: Future[str], kernel_name: str, submitted_ns: int
+) -> None:
+    """Record a pooled backend compile's submit-to-done time when it finishes.
+
+    The worker runs in another process, whose timing recorder this process never
+    sees, so the parent times it: from submission to the moment the result
+    arrives, which includes any wait for a free worker. A failed compile is
+    recorded too, with its error, as a failed inline compile would be.
+    """
+    add_done_callback = getattr(task, "add_done_callback", None)
+    if add_done_callback is None:
+        return
+
+    def _record(done: Future[str]) -> None:
+        try:
+            error = None if done.cancelled() else done.exception()
+            timing_recorder.record_completed(
+                timing_recorder.POOLED_BACKEND_COMPILE_EVENT,
+                submitted_ns,
+                time.perf_counter_ns(),
+                kernel=kernel_name,
+                tool="dbo-opt",
+                mode="pool",
+                error=None if error is None else type(error).__name__,
+            )
+        except Exception:  # noqa: BLE001 - timing must not fail a compile
+            logger.debug("pooled backend timing for %s skipped", kernel_name)
+
+    add_done_callback(_record)
+
+
 def _prepare_kernel(
     kernel_name: str,
     output_dir: str,
@@ -479,7 +513,8 @@ class SpyreAsyncCompile(AsyncCompile):
             # parallel too, rather than accidentally compiling it inline.
             self.wait_pool_ready()
             if self.use_process_pool():
-                return self.process_pool().submit(
+                submitted_ns = time.perf_counter_ns()
+                task = self.process_pool().submit(
                     _run_backend_compiler,
                     kernel_name,
                     compile_dir,
@@ -488,6 +523,9 @@ class SpyreAsyncCompile(AsyncCompile):
                     ktir_device_mlir,
                     timeout,
                 )
+                if timing_recorder.is_enabled():
+                    _time_pooled_backend_compile(task, kernel_name, submitted_ns)
+                return task
 
         with timing_recorder.stage(_BACKEND_STAGE, kernel=kernel_name, tool="dbo-opt"):
             _run_backend_compiler(
@@ -630,6 +668,11 @@ class SpyreAsyncCompile(AsyncCompile):
                     exc_info=True,
                 )
             kernel_provenance = None
+
+        if kernel_provenance is not None:
+            # Always kept: it is what spyre_trace_handler resolves trace events
+            # against, and a handler can be chosen after the compile.
+            record_kernel_provenance(kernel_name, finalized_specs, kernel_provenance)
 
         if _spyre_config.kernel_cost_dir:
             record_kernel_cost(kernel_name, specs, kernel_provenance)
