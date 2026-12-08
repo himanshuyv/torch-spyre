@@ -148,7 +148,6 @@ class TestAddProvenance:
             op_info={},
             tiled_symbols=[],
             tiled_symbol_trip_counts={},
-            symbolic_dim_bounds={},
             node_output_ranges=None,
             completed_producer_cores=(),
             debug_handle=handle,
