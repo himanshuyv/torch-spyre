@@ -87,6 +87,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, ContextManager, Optional
 
+import torch
+
 from . import config
 from .logging_utils import get_inductor_logger
 
@@ -328,6 +330,75 @@ _NULL_REGION = _NullRegion()
 RECORDER = TimingRecorder()
 
 
+# Types a profiler span arg keeps as they are. Anything else (a sympy expression,
+# a dtype) is passed as its str(), as dump_json does: the profiler would otherwise
+# drop the value with a UserWarning about its type.
+_SPAN_ARG_TYPES = (bool, int, float, str, type(None))
+
+
+class _ProfilerSpan:
+    """A timed region that is also a span in the running torch.profiler trace.
+
+    Wraps the record's region (or the null one when ``timing`` is off), so the
+    span opens before it and closes after it, and an exception still closes both
+    and propagates. Metadata a call site writes into the event after entering is
+    in the record only: the span's args are fixed when it opens.
+    """
+
+    __slots__ = ("_region", "_span")
+
+    def __init__(self, region: ContextManager[_Event], span: Any) -> None:
+        self._region = region
+        self._span = span
+
+    def __enter__(self) -> _Event:
+        self._span.__enter__()
+        try:
+            return self._region.__enter__()
+        except BaseException:
+            self._span.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            self._region.__exit__(exc_type, exc, tb)
+        finally:
+            self._span.__exit__(None, None, None)
+
+
+_span_failure_warned = False
+
+
+def _profiler_span(
+    region: ContextManager[_Event], name: str, meta: dict[str, Any]
+) -> ContextManager[_Event]:
+    """``region`` as a profiler span too, or ``region`` alone if the span fails."""
+    global _span_failure_warned
+    try:
+        if meta:
+            args = {
+                key: value if isinstance(value, _SPAN_ARG_TYPES) else str(value)
+                for key, value in meta.items()
+            }
+            # input_values must be a tuple or list: None aborts the process from
+            # C++ (a TORCH_CHECK in the constructor) rather than raising.
+            span = torch._C._profiler._RecordFunctionFast(name, (), args)
+        else:
+            span = torch._C._profiler._RecordFunctionFast(name)
+    except Exception as exc:
+        # A measurement must never be the reason a compile fails.
+        if not _span_failure_warned:
+            _span_failure_warned = True
+            logger.warning(
+                "timing region %s not added to the profiler trace: %s: %s",
+                name,
+                type(exc).__name__,
+                exc,
+            )
+        return region
+    return _ProfilerSpan(region, span)
+
+
 def _git_sha(path: str) -> str:
     """Short HEAD sha of the checkout containing ``path``, or "" if there is none."""
     try:
@@ -404,11 +475,25 @@ def is_enabled() -> bool:
     return config.timing
 
 
+def is_trace_enabled() -> bool:
+    """Whether regions become spans in a torch.profiler trace that is recording."""
+    return torch.autograd.profiler._is_profiler_enabled and config.timing_trace
+
+
 def stage(name: str, **meta: Any) -> ContextManager[_Event]:
-    """Time a region when timing is on; otherwise do nothing."""
-    if not config.timing:
-        return _NULL_REGION
-    return RECORDER.stage(name, **meta)
+    """Time a region when timing is on; otherwise do nothing.
+
+    With ``timing_trace`` on and a profiler recording, the region is also a span
+    of the same name in the profiler trace, whether or not ``timing`` is on.
+    """
+    region: ContextManager[_Event] = (
+        RECORDER.stage(name, **meta) if config.timing else _NULL_REGION
+    )
+    # The profiler flag is read first: it is a plain module attribute, while a
+    # config read costs ~1 us, so a compile nobody is profiling pays nothing more.
+    if is_trace_enabled():
+        return _profiler_span(region, name, meta)
+    return region
 
 
 def set_run_meta(**kv: Any) -> None:
@@ -458,6 +543,7 @@ __all__ = [
     "append_run_meta",
     "dump_and_finalize",
     "is_enabled",
+    "is_trace_enabled",
     "record_path",
     "set_run_meta",
     "stage",

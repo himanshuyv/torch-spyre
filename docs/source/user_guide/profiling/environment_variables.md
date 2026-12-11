@@ -87,11 +87,50 @@ nothing here reports how long a kernel takes on device.
 |---|---|
 | `TORCH_SPYRE_TIMING=1` | Record structured frontend compile timings (default off) |
 | `TORCH_SPYRE_TIMING_OUT=path/rec.json` | Write the record to `path/rec.<pid>.json` at process exit. Empty keeps events in memory only |
+| `TORCH_SPYRE_TIMING_TRACE=1` | Also show each timed region as a span in a `torch.profiler` trace (default off). Independent of `TORCH_SPYRE_TIMING` |
 
 ```bash
 TORCH_SPYRE_TIMING=1 TORCH_SPYRE_TIMING_OUT=/tmp/rec.json python3 my_model.py
 # -> /tmp/rec.<pid>.json
 ```
+
+### Compile timings in a profiler trace
+
+With `TORCH_SPYRE_TIMING_TRACE=1`, every region in the tables below is also a
+span in a running `torch.profiler` trace. A span has the same name as its
+region (`pipeline:...`, `pass:...`, `stage:...`), uses category `cpu_op`, and
+sits on the row of the thread that compiles. It nests under PyTorch's own
+`... (dynamo_timed)` compile spans, so one trace shows the compile and the
+kernels it produced:
+
+```python
+import os
+os.environ["TORCH_SPYRE_TIMING_TRACE"] = "1"  # or set it in the shell
+
+from torch.profiler import ProfilerActivity, profile
+
+compiled = torch.compile(model)
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]) as prof:
+    compiled(x)  # the first call compiles; profile it
+prof.export_chrome_trace("trace.json")
+```
+
+- Spans appear only for compiles that run while the profiler records. A
+  `schedule` that skips the first steps misses the compile, and a warm cache
+  skips the passes entirely, so profile the first call of a cold compile
+  (`TORCHINDUCTOR_FORCE_DISABLE_CACHES=1`).
+- This does not need `TORCH_SPYRE_TIMING`. Set both to get the trace and the
+  JSON record from one run.
+- A region's keyword metadata, such as `kernel` on per-kernel stages, becomes
+  span `args` only with `profile(record_shapes=True)`, as the profiler requires.
+  Counts that a pipeline adds after it starts (`input_operations`,
+  `output_operations`) are in the JSON record only.
+- Work in Inductor's compile worker processes is not in the trace, because the
+  profiler records this process only. With Inductor's default in-process
+  compile, the frontend passes all run in this process.
+- `stage:torch:*` regions are not repeated: PyTorch already emits those
+  phases as `(dynamo_timed)` spans.
+- With no profiler recording, the setting adds nothing to a compile.
 
 Each event carries `inclusive_ns` and `self_ns` (inclusive minus direct
 children), so a pipeline total and its per-pass breakdown can be read from

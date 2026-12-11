@@ -579,3 +579,164 @@ class TestPipelineHooks:
         }
         assert pass_event.meta == {"input_nodes": 2, "output_nodes": 3}
         assert pass_event.parent_ordinal == pipeline_event.ordinal
+
+
+@contextlib.contextmanager
+def _profiling(record_shapes=False):
+    """A CPU-only torch.profiler session, for checking the spans regions open."""
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    with torch.profiler.profile(
+        activities=activities, record_shapes=record_shapes
+    ) as prof:
+        yield prof
+
+
+def _spans(prof):
+    """Profiler events by name, for the names a timing region can have."""
+    prefixes = ("pipeline:", "pass:", "stage:", "validate:")
+    return {
+        event.name: event for event in prof.events() if event.name.startswith(prefixes)
+    }
+
+
+class TestProfilerSpans:
+    """TORCH_SPYRE_TIMING_TRACE puts timing regions into a profiler trace."""
+
+    def test_no_spans_by_default(self):
+        with config.patch({"timing": False, "timing_trace": False}):
+            with _profiling() as prof:
+                with timing_recorder.stage("pipeline:P"):
+                    pass
+        assert _spans(prof) == {}
+
+    def test_the_gate_needs_a_recording_profiler(self):
+        with config.patch({"timing_trace": True}):
+            assert not timing_recorder.is_trace_enabled()
+            with _profiling():
+                assert timing_recorder.is_trace_enabled()
+            assert not timing_recorder.is_trace_enabled()
+        with config.patch({"timing_trace": False}), _profiling():
+            assert not timing_recorder.is_trace_enabled()
+
+    def test_no_span_is_built_without_a_profiler(self):
+        with (
+            config.patch({"timing": False, "timing_trace": True}),
+            patch.object(torch._C._profiler, "_RecordFunctionFast") as span,
+        ):
+            region = timing_recorder.stage("pipeline:P", passes=1)
+        span.assert_not_called()
+        assert region is timing_recorder._NULL_REGION
+
+    def test_spans_nest_without_a_record(self):
+        """The trace needs no JSON record: ``timing`` stays off."""
+        with config.patch({"timing": False, "timing_trace": True}):
+            with _profiling() as prof:
+                with timing_recorder.stage("pipeline:P") as event:
+                    # The record is off, so annotating the event keeps nothing.
+                    event.meta["output_operations"] = 3
+                    with timing_recorder.stage("pass:P:a"):
+                        pass
+                    with timing_recorder.stage("pass:P:b"):
+                        pass
+        spans = _spans(prof)
+        assert set(spans) == {"pipeline:P", "pass:P:a", "pass:P:b"}
+        assert spans["pass:P:a"].cpu_parent is spans["pipeline:P"]
+        assert spans["pass:P:b"].cpu_parent is spans["pipeline:P"]
+        assert timing_recorder.RECORDER.events == ()
+
+    def test_spans_and_record_together(self):
+        with config.patch({"timing": True, "timing_trace": True}):
+            with _profiling() as prof:
+                with timing_recorder.stage("pipeline:P", passes=1):
+                    with timing_recorder.stage("pass:P:a"):
+                        pass
+        assert set(_spans(prof)) == {"pipeline:P", "pass:P:a"}
+        events = _by_name(timing_recorder.RECORDER)
+        assert set(events) == {"pipeline:P", "pass:P:a"}
+        assert events["pipeline:P"].meta == {"passes": 1}
+        assert events["pass:P:a"].parent_ordinal == events["pipeline:P"].ordinal
+
+    def test_metadata_becomes_span_args(self, tmp_path):
+        """Under record_shapes=True; a value of another type is passed as str()."""
+        import sympy
+
+        with config.patch({"timing": False, "timing_trace": True}):
+            with _profiling(record_shapes=True) as prof:
+                with timing_recorder.stage(
+                    "stage:SpyreAsyncCompile:generate_bundle",
+                    kernel="sdsc_fused_add_0",
+                    specs=2,
+                    bound=sympy.Symbol("s0") + 1,
+                ):
+                    pass
+        trace_path = tmp_path / "trace.json"
+        prof.export_chrome_trace(os.fspath(trace_path))
+        trace = json.loads(trace_path.read_text())
+        (event,) = [
+            event
+            for event in trace["traceEvents"]
+            if event.get("name") == "stage:SpyreAsyncCompile:generate_bundle"
+        ]
+        assert event["args"]["kernel"] == "sdsc_fused_add_0"
+        assert event["args"]["specs"] == 2
+        assert event["args"]["bound"] == "s0 + 1"
+
+    def test_a_raising_region_closes_its_span(self):
+        with config.patch({"timing": True, "timing_trace": True}):
+            with _profiling() as prof:
+                with pytest.raises(ValueError):
+                    with timing_recorder.stage("pass:P:raises"):
+                        raise ValueError("boom")
+                with timing_recorder.stage("pass:P:after"):
+                    pass
+        spans = _spans(prof)
+        assert set(spans) == {"pass:P:raises", "pass:P:after"}
+        # Had the first span stayed open, the second would nest inside it.
+        assert spans["pass:P:after"].cpu_parent is None
+        events = _by_name(timing_recorder.RECORDER)
+        assert events["pass:P:raises"].error == "ValueError: boom"
+
+    def test_a_span_that_cannot_be_built_falls_back_to_the_region(self, monkeypatch):
+        monkeypatch.setattr(timing_recorder, "_span_failure_warned", False)
+        with (
+            config.patch({"timing": True, "timing_trace": True}),
+            patch.object(
+                torch._C._profiler,
+                "_RecordFunctionFast",
+                side_effect=RuntimeError("no span"),
+            ),
+            patch.object(timing_recorder.logger, "warning") as warning,
+            _profiling(),
+        ):
+            with timing_recorder.stage("pass:P:a"):
+                pass
+            with timing_recorder.stage("pass:P:b"):
+                pass
+        assert set(_by_name(timing_recorder.RECORDER)) == {"pass:P:a", "pass:P:b"}
+        assert warning.call_count == 1
+
+    def test_pre_scheduling_passes_appear_in_the_trace(self):
+        from torch_spyre._inductor.passes import CustomPreSchedulingPasses
+
+        graph = _make_spyre_graph()
+
+        def my_pass(g):
+            pass
+
+        pipeline = CustomPreSchedulingPasses.__new__(CustomPreSchedulingPasses)
+        pipeline.passes = [my_pass]
+
+        with (
+            config.patch({"timing": False, "timing_trace": True}),
+            _only_the_pass_loop(),
+            _profiling() as prof,
+        ):
+            pipeline(graph)
+
+        spans = _spans(prof)
+        pipeline_span = spans["pipeline:CustomPreSchedulingPasses"]
+        loop_span = spans["stage:CustomPreSchedulingPasses:pass_loop"]
+        pass_span = spans[_pass_event(CustomPreSchedulingPasses, "my_pass")]
+        assert loop_span.cpu_parent is pipeline_span
+        assert pass_span.cpu_parent is loop_span
+        assert timing_recorder.RECORDER.events == ()
